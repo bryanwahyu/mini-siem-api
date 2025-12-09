@@ -26,6 +26,19 @@ type Config struct {
 	Logging  struct {
 		Level string
 	}
+	ThreatIntel struct {
+		Enabled           bool
+		AbuseIPDBKey      string
+		AlienVaultOTXKey  string
+	}
+	Correlation struct {
+		Enabled bool
+	}
+	AutoBlock struct {
+		Enabled  bool
+		DryRun   bool
+		Method   string // "iptables" or "ufw"
+	}
 }
 
 // Load reads configuration from environment variables with sensible defaults.
@@ -57,6 +70,19 @@ func Load() (*Config, error) {
 	}
 
 	cfg.Logging.Level = firstNonEmpty(os.Getenv("MINI_SIEM_LOG_LEVEL"), "info")
+
+	// Threat Intelligence
+	cfg.ThreatIntel.Enabled = parseBool(os.Getenv("MINI_SIEM_THREAT_INTEL_ENABLED"), true)
+	cfg.ThreatIntel.AbuseIPDBKey = os.Getenv("MINI_SIEM_ABUSEIPDB_API_KEY")
+	cfg.ThreatIntel.AlienVaultOTXKey = os.Getenv("MINI_SIEM_ALIENVAULT_API_KEY")
+
+	// Correlation Engine
+	cfg.Correlation.Enabled = parseBool(os.Getenv("MINI_SIEM_CORRELATION_ENABLED"), true)
+
+	// Auto-blocking
+	cfg.AutoBlock.Enabled = parseBool(os.Getenv("MINI_SIEM_AUTO_BLOCK_ENABLED"), false)
+	cfg.AutoBlock.DryRun = parseBool(os.Getenv("MINI_SIEM_AUTO_BLOCK_DRY_RUN"), true)
+	cfg.AutoBlock.Method = firstNonEmpty(os.Getenv("MINI_SIEM_AUTO_BLOCK_METHOD"), "iptables")
 
 	return cfg, nil
 }
