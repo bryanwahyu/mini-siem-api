@@ -14,10 +14,14 @@ import (
 	"server-analyst/mini-siem-api/api"
 	docs "server-analyst/mini-siem-api/api/docs"
 	"server-analyst/mini-siem-api/config"
+	"server-analyst/mini-siem-api/infra/actions"
+	"server-analyst/mini-siem-api/infra/correlation"
 	"server-analyst/mini-siem-api/infra/database"
+	"server-analyst/mini-siem-api/infra/enrichment"
 	"server-analyst/mini-siem-api/infra/metrics"
 	"server-analyst/mini-siem-api/infra/repositories"
 	"server-analyst/mini-siem-api/infra/services"
+	"server-analyst/mini-siem-api/infra/threat_intel"
 )
 
 func main() {
@@ -58,7 +62,70 @@ func main() {
 	decisionRepo := repositories.NewDecisionRepository(db)
 
 	ctx := context.Background()
-	eventService, err := services.NewEventService(ctx, eventRepo, detectionRepo, ruleRepo, archiver, metricCollector, logger)
+
+	// Initialize threat intelligence providers
+	var threatIntelProvider threat_intel.ThreatIntelProvider
+	if cfg.ThreatIntel.Enabled {
+		providers := []threat_intel.ThreatIntelProvider{}
+
+		if cfg.ThreatIntel.AlienVaultOTXKey != "" {
+			otx := threat_intel.NewAlienVaultOTXProvider(cfg.ThreatIntel.AlienVaultOTXKey)
+			if otx != nil {
+				providers = append(providers, otx)
+				logger.Info().Msg("AlienVault OTX threat intelligence enabled")
+			}
+		}
+
+		if cfg.ThreatIntel.AbuseIPDBKey != "" {
+			abuseipdb := threat_intel.NewAbuseIPDBProvider(cfg.ThreatIntel.AbuseIPDBKey)
+			if abuseipdb != nil {
+				providers = append(providers, abuseipdb)
+				logger.Info().Msg("AbuseIPDB threat intelligence enabled")
+			}
+		}
+
+		if len(providers) > 0 {
+			threatIntelProvider = threat_intel.NewMultiProvider(providers...)
+		}
+	}
+
+	// Initialize enrichment service
+	enrichmentSvc := enrichment.NewEnrichmentService(threatIntelProvider, logger, cfg.ThreatIntel.Enabled)
+
+	// Initialize correlation engine
+	correlationEngine := correlation.NewCorrelationEngine(logger, cfg.Correlation.Enabled)
+	if cfg.Correlation.Enabled {
+		logger.Info().Msg("Correlation engine enabled")
+	}
+
+	// Initialize auto-blocking service
+	var blockerSvc *actions.IPBlockerService
+	if cfg.AutoBlock.Enabled {
+		var executor actions.ActionExecutor
+
+		if cfg.AutoBlock.Method == "ufw" {
+			executor = actions.NewUFWExecutor(logger)
+			logger.Info().Str("method", "ufw").Bool("dry_run", cfg.AutoBlock.DryRun).Msg("Auto-blocking enabled")
+		} else {
+			executor = actions.NewIptablesExecutor(logger)
+			logger.Info().Str("method", "iptables").Bool("dry_run", cfg.AutoBlock.DryRun).Msg("Auto-blocking enabled")
+		}
+
+		blockerSvc = actions.NewIPBlockerService(executor, logger, cfg.AutoBlock.Enabled, cfg.AutoBlock.DryRun)
+	}
+
+	eventService, err := services.NewEventService(
+		ctx,
+		eventRepo,
+		detectionRepo,
+		ruleRepo,
+		archiver,
+		metricCollector,
+		logger,
+		enrichmentSvc,
+		correlationEngine,
+		blockerSvc,
+	)
 	if err != nil {
 		logger.Fatal().Err(err).Msg("failed to initialise event service")
 	}

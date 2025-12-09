@@ -7,19 +7,25 @@ import (
 
 	"server-analyst/mini-siem-api/domain"
 	domainservices "server-analyst/mini-siem-api/domain/services"
+	"server-analyst/mini-siem-api/infra/actions"
+	"server-analyst/mini-siem-api/infra/correlation"
+	"server-analyst/mini-siem-api/infra/enrichment"
 	"server-analyst/mini-siem-api/infra/metrics"
 	"server-analyst/mini-siem-api/infra/storage"
 )
 
 // EventService orchestrates event ingestion, detection, and archiving.
 type EventService struct {
-	eventsRepo     domain.EventRepository
-	detectionsRepo domain.DetectionRepository
-	rulesRepo      domain.RuleRepository
-	engine         *domainservices.RuleEngine
-	archiver       storage.Archiver
-	metrics        *metrics.Metrics
-	logger         zerolog.Logger
+	eventsRepo       domain.EventRepository
+	detectionsRepo   domain.DetectionRepository
+	rulesRepo        domain.RuleRepository
+	engine           *domainservices.RuleEngine
+	archiver         storage.Archiver
+	metrics          *metrics.Metrics
+	logger           zerolog.Logger
+	enrichment       *enrichment.EnrichmentService
+	correlation      *correlation.CorrelationEngine
+	blocker          *actions.IPBlockerService
 }
 
 // NewEventService constructs the service and warms the rule engine.
@@ -31,6 +37,9 @@ func NewEventService(
 	archiver storage.Archiver,
 	metrics *metrics.Metrics,
 	logger zerolog.Logger,
+	enrichmentSvc *enrichment.EnrichmentService,
+	correlationEngine *correlation.CorrelationEngine,
+	blockerSvc *actions.IPBlockerService,
 ) (*EventService, error) {
 	if archiver == nil {
 		archiver = storage.NoopArchiver{}
@@ -46,13 +55,16 @@ func NewEventService(
 	}
 
 	return &EventService{
-		eventsRepo:     events,
-		detectionsRepo: detections,
-		rulesRepo:      rules,
-		engine:         engine,
-		archiver:       archiver,
-		metrics:        metrics,
-		logger:         logger,
+		eventsRepo:       events,
+		detectionsRepo:   detections,
+		rulesRepo:        rules,
+		engine:           engine,
+		archiver:         archiver,
+		metrics:          metrics,
+		logger:           logger,
+		enrichment:       enrichmentSvc,
+		correlation:      correlationEngine,
+		blocker:          blockerSvc,
 	}, nil
 }
 
@@ -70,6 +82,13 @@ func (s *EventService) Ingest(ctx context.Context, event *domain.Event) ([]*doma
 	if event == nil {
 		return nil, nil
 	}
+
+	// Step 1: Enrich event with threat intelligence
+	if s.enrichment != nil {
+		_ = s.enrichment.EnrichEvent(ctx, event) // best effort
+	}
+
+	// Step 2: Persist event
 	if err := s.eventsRepo.Save(ctx, event); err != nil {
 		s.recordError()
 		s.logger.Error().Err(err).Str("source", event.Source).Msg("failed to persist event")
@@ -78,12 +97,29 @@ func (s *EventService) Ingest(ctx context.Context, event *domain.Event) ([]*doma
 	s.recordEvent()
 	_ = s.archiver.ArchiveEvent(ctx, event) // best effort
 
+	// Step 3: Run regex-based detection rules
 	detections := s.engine.Evaluate(event)
+
+	// Step 4: Run correlation engine for time-windowed detections
+	if s.correlation != nil {
+		correlationDetections := s.correlation.Evaluate(ctx, event)
+		detections = append(detections, correlationDetections...)
+	}
+
+	// Step 5: Persist detections
 	if err := s.persistDetections(ctx, detections); err != nil {
 		s.recordError()
 		s.logger.Error().Err(err).Uint64("event_id", event.ID).Msg("failed to persist detections")
 		return nil, err
 	}
+
+	// Step 6: Execute automated actions (blocking)
+	if s.blocker != nil {
+		for _, detection := range detections {
+			_ = s.blocker.AutoBlockFromDetection(ctx, detection, event) // best effort
+		}
+	}
+
 	s.logger.Info().Uint64("event_id", event.ID).Int("detections", len(detections)).Msg("event ingested")
 	return detections, nil
 }
@@ -93,19 +129,47 @@ func (s *EventService) IngestBatch(ctx context.Context, events []*domain.Event) 
 	if len(events) == 0 {
 		return nil, nil
 	}
+
+	// Step 1: Enrich all events
+	if s.enrichment != nil {
+		for _, evt := range events {
+			_ = s.enrichment.EnrichEvent(ctx, evt) // best effort
+		}
+	}
+
+	// Step 2: Persist batch
 	if err := s.eventsRepo.SaveBatch(ctx, events); err != nil {
 		s.recordError()
 		s.logger.Error().Err(err).Int("events", len(events)).Msg("failed to persist batch events")
 		return nil, err
 	}
 
+	// Step 3: Run detections
 	var allDetections []*domain.Detection
 	for _, evt := range events {
 		s.recordEvent()
 		_ = s.archiver.ArchiveEvent(ctx, evt)
+
+		// Regex-based detections
 		detections := s.engine.Evaluate(evt)
+
+		// Correlation detections
+		if s.correlation != nil {
+			correlationDetections := s.correlation.Evaluate(ctx, evt)
+			detections = append(detections, correlationDetections...)
+		}
+
 		allDetections = append(allDetections, detections...)
+
+		// Execute automated actions
+		if s.blocker != nil {
+			for _, detection := range detections {
+				_ = s.blocker.AutoBlockFromDetection(ctx, detection, evt) // best effort
+			}
+		}
 	}
+
+	// Step 4: Persist all detections
 	if err := s.persistDetections(ctx, allDetections); err != nil {
 		s.recordError()
 		s.logger.Error().Err(err).Int("events", len(events)).Msg("failed to persist batch detections")
