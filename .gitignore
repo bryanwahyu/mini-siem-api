@@ -24,7 +24,7 @@ sa_samples.log
 *.db
 *.sqlite
 *.sqlite3
-spool/
+/spool/
 *.tar
 *.tar.gz
 *.tgz
