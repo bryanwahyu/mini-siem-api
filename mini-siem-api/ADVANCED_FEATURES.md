@@ -337,12 +337,12 @@ curl -X POST http://localhost:8085/events \
   -H 'Content-Type: application/json' \
   -d '{
     "source":"test",
-    "ip":"89.248.165.2",
+    "ip":"203.0.113.50",
     "message":"test event from known malicious IP"
   }'
 
 # Check event metadata for reputation data
-curl http://localhost:8085/events | jq '.[] | select(.ip == "89.248.165.2") | .metadata.reputation'
+curl http://localhost:8085/events | jq '.[] | select(.ip == "203.0.113.50") | .metadata.reputation'
 ```
 
 ### Test Correlation Engine
